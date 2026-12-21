@@ -70,20 +70,24 @@ set the named environment variable on the host; do not put it in the config.
 
 Type a message and press Enter. Enter `/reconnect` (or `/r`) to disconnect and
 restart discovery; type `/` to see command suggestions and press Tab to complete.
-Toggle **Host inference** on the machine with the model; toggle **Use peer
-inference** on the other to start the displayed local OpenAI-compatible
-endpoint. Switches default to off and are saved in the config when changed, so
-hosting and proxying resume automatically on the next launch. If a saved proxy
-cannot bind its port, the TUI reports the error and retries on the next launch.
-The local endpoint stays up across disconnects and returns HTTP 503 when there
-is no peer. In-flight requests fail on disconnect and are not replayed. Chat
-has no offline queue or history; file transfer is not in this TUI. Ctrl+Q quits.
+Type `/send PATH` (quote paths containing spaces) to send a file to the
+connected peer. Incoming files are saved in `~/Downloads` (created if needed)
+without overwriting existing files, and both sending and receiving show a live
+progress bar in the TUI. Toggle **Host inference** on the machine with the
+model; toggle **Use peer inference** on the other to start the displayed local
+OpenAI-compatible endpoint. Switches default to off and are saved in the config
+when changed, so hosting and proxying resume automatically on the next launch.
+If a saved proxy cannot bind its port, the TUI reports the error and retries on
+the next launch. The local endpoint stays up across disconnects and returns
+HTTP 503 when there is no peer. In-flight requests fail on disconnect and are
+not replayed. Chat has no offline queue or history. Ctrl+Q quits.
 
 **Private environments only:** automatic connections have no GTI authentication
 or application-layer encryption. Names and device IDs can be impersonated. A
-nearby peer may read chat and prompts or use inference when hosting is enabled.
-A saved **Host inference** switch enables hosting again on startup. The proxy
-binds to loopback but other local processes can use it.
+nearby peer may read chat and prompts, send files into your `~/Downloads`
+folder, or use inference when hosting is enabled. A saved **Host inference**
+switch enables hosting again on startup. The proxy binds to loopback but other
+local processes can use it.
 
 ## Legacy commands
 

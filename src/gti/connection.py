@@ -14,13 +14,15 @@ import os
 import random
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Callable, Dict, Optional, Tuple, Union
 
 from .config import Config
 from .peer import Peer, RequestContext
 from .protocol import Status
-from .services.base import CHAT_SERVICE_ID, LLM_SERVICE_ID
+from .services.base import CHAT_SERVICE_ID, FILE_TRANSFER_SERVICE_ID, LLM_SERVICE_ID
 from .services.chat import ChatService
+from .services.file_transfer import FileTransferService
 from .transport import Transport
 
 if TYPE_CHECKING:
@@ -60,6 +62,9 @@ TransportFactory = Callable[[str], Transport]
 StatusCallback = Callable[[str], None]
 MessageCallback = Callable[[str, str], None]
 InfoCallback = Callable[[Optional[PeerInfo]], None]
+FileCallback = Callable[[str, Path], None]
+TransferProgressCallback = Callable[[str, str, int, int], None]
+TransferErrorCallback = Callable[[str, str, str], None]
 
 
 class ConnectionManager:
@@ -73,6 +78,10 @@ class ConnectionManager:
                  on_status: Optional[StatusCallback] = None,
                  on_message: Optional[MessageCallback] = None,
                  on_peer: Optional[InfoCallback] = None,
+                 on_file: Optional[FileCallback] = None,
+                 on_transfer_progress: Optional[TransferProgressCallback] = None,
+                 on_transfer_error: Optional[TransferErrorCallback] = None,
+                 download_dir: Optional[Union[str, Path]] = None,
                  retry_delay: float = 2.0, heartbeat_interval: float = 15.0,
                  heartbeat_timeout: float = 120.0, handshake_timeout: float = 30.0,
                  fallback_delay: float = 3.0) -> None:
@@ -82,6 +91,17 @@ class ConnectionManager:
         self._on_status = on_status or (lambda _: None)
         self._on_message = on_message or (lambda _name, _message: None)
         self._on_peer = on_peer or (lambda _: None)
+        self._on_file = on_file or (lambda _name, _path: None)
+        self._on_transfer_progress = on_transfer_progress or (
+            lambda _direction, _name, _done, _total: None
+        )
+        self._on_transfer_error = on_transfer_error or (
+            lambda _direction, _name, _message: None
+        )
+        self.download_dir = (
+            Path(download_dir).expanduser() if download_dir is not None
+            else Path.home() / "Downloads"
+        )
         self.retry_delay = retry_delay
         self.heartbeat_interval = heartbeat_interval
         self.heartbeat_timeout = heartbeat_timeout
@@ -92,8 +112,97 @@ class ConnectionManager:
         self.host_inference = False
         self._llm_service: Optional["LLMService"] = None
         self._chat = ChatService()
+        self._files = FileTransferService(
+            on_file=self._handle_file,
+            receive_dir=self.download_dir,
+            on_receive_start=self._receive_start,
+            on_receive_progress=self._receive_progress,
+            on_receive_error=self._receive_error,
+        )
         self._runner: Optional["asyncio.Task[None]"] = None
         self._announcements: "set[asyncio.Task[None]]" = set()
+
+    def set_callbacks(
+        self,
+        *,
+        on_status: Optional[StatusCallback] = None,
+        on_message: Optional[MessageCallback] = None,
+        on_peer: Optional[InfoCallback] = None,
+        on_file: Optional[FileCallback] = None,
+        on_transfer_progress: Optional[TransferProgressCallback] = None,
+        on_transfer_error: Optional[TransferErrorCallback] = None,
+    ) -> None:
+        """Replace connection, chat and file-transfer callbacks."""
+        self._on_status = on_status or (lambda _: None)
+        self._on_message = on_message or (lambda _name, _message: None)
+        self._on_peer = on_peer or (lambda _: None)
+        self._on_file = on_file or (lambda _name, _path: None)
+        self._on_transfer_progress = on_transfer_progress or (
+            lambda _direction, _name, _done, _total: None
+        )
+        self._on_transfer_error = on_transfer_error or (
+            lambda _direction, _name, _message: None
+        )
+
+    def add_callbacks(
+        self,
+        *,
+        on_status: Optional[StatusCallback] = None,
+        on_message: Optional[MessageCallback] = None,
+        on_peer: Optional[InfoCallback] = None,
+        on_file: Optional[FileCallback] = None,
+        on_transfer_progress: Optional[TransferProgressCallback] = None,
+        on_transfer_error: Optional[TransferErrorCallback] = None,
+    ) -> None:
+        """Attach extra callbacks without replacing existing listeners."""
+        if on_status is not None:
+            previous_status = self._on_status
+            def status(value: str) -> None:
+                previous_status(value)
+                on_status(value)
+            self._on_status = status
+        if on_message is not None:
+            previous_message = self._on_message
+            def message(name: str, text: str) -> None:
+                previous_message(name, text)
+                on_message(name, text)
+            self._on_message = message
+        if on_peer is not None:
+            previous_peer = self._on_peer
+            def peer(info: Optional[PeerInfo]) -> None:
+                previous_peer(info)
+                on_peer(info)
+            self._on_peer = peer
+        if on_file is not None:
+            previous_file = self._on_file
+            def file(name: str, path: Path) -> None:
+                previous_file(name, path)
+                on_file(name, path)
+            self._on_file = file
+        if on_transfer_progress is not None:
+            previous_progress = self._on_transfer_progress
+            def progress(direction: str, name: str, done: int, total: int) -> None:
+                previous_progress(direction, name, done, total)
+                on_transfer_progress(direction, name, done, total)
+            self._on_transfer_progress = progress
+        if on_transfer_error is not None:
+            previous_error = self._on_transfer_error
+            def error(direction: str, name: str, message: str) -> None:
+                previous_error(direction, name, message)
+                on_transfer_error(direction, name, message)
+            self._on_transfer_error = error
+
+    def _handle_file(self, name: str, path: Path) -> None:
+        self._on_file(name, path)
+
+    def _receive_start(self, name: str, total: int) -> None:
+        self._on_transfer_progress("receive", name, 0, total)
+
+    def _receive_progress(self, name: str, done: int, total: int) -> None:
+        self._on_transfer_progress("receive", name, done, total)
+
+    def _receive_error(self, name: str, message: str) -> None:
+        self._on_transfer_error("receive", name, message)
 
     def _ble_factory(self, role: str) -> Transport:
         from .adapters.ble import BLETransport
@@ -139,6 +248,31 @@ class ConnectionManager:
             raise ConnectionError("no connected peer")
         await self._chat.send(text, peer)
 
+    async def send_file(self, path: Union[str, Path]) -> None:
+        path = Path(path).expanduser()
+        name = path.name or str(path)
+        try:
+            if not path.is_file():
+                raise FileNotFoundError(f"no such file: {path}")
+            peer = self.peer
+            if peer is None or peer.is_closed:
+                raise ConnectionError("no connected peer")
+            total = path.stat().st_size
+            self._on_transfer_progress("send", name, 0, total)
+            await self._files.send(
+                path,
+                peer,
+                on_progress=lambda done, size: self._on_transfer_progress(
+                    "send", name, done, size
+                ),
+            )
+        except asyncio.CancelledError:
+            self._on_transfer_error("send", name, "transfer cancelled")
+            raise
+        except Exception as exc:
+            self._on_transfer_error("send", name, str(exc))
+            raise
+
     def _set_peer_info(self, info: Optional[PeerInfo]) -> None:
         if info != self.peer_info:
             self.peer_info = info
@@ -177,6 +311,7 @@ class ConnectionManager:
             chat = ChatService(received)
             peer.register(CONTROL_SERVICE_ID, control)
             peer.register(CHAT_SERVICE_ID, chat.handle)
+            peer.register(FILE_TRANSFER_SERVICE_ID, self._files.handle)
             peer.register(LLM_SERVICE_ID, self._handle_llm)
             await peer.start()
             info = await self._exchange(peer, self.handshake_timeout)

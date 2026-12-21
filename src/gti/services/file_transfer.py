@@ -43,6 +43,9 @@ DEFAULT_CHUNK_SIZE = 16 * 1024  # 16 KiB
 
 FileCallback = Callable[[str, Path], None]
 ProgressCallback = Callable[[int, int], None]
+ReceiveStartCallback = Callable[[str, int], None]
+ReceiveProgressCallback = Callable[[str, int, int], None]
+ReceiveErrorCallback = Callable[[str, str], None]
 
 
 def unique_path(directory: Union[str, Path], name: str) -> Path:
@@ -91,11 +94,17 @@ class FileTransferService:
         receive_dir: Optional[Union[str, Path]] = None,
         max_size: Optional[int] = None,
         on_progress: Optional[ProgressCallback] = None,
+        on_receive_start: Optional[ReceiveStartCallback] = None,
+        on_receive_progress: Optional[ReceiveProgressCallback] = None,
+        on_receive_error: Optional[ReceiveErrorCallback] = None,
     ) -> None:
         self._on_file: FileCallback = on_file or (lambda _n, _p: None)
         self._receive_dir = Path(receive_dir) if receive_dir is not None else None
         self._max_size = max_size
         self._on_progress = on_progress
+        self._on_receive_start = on_receive_start
+        self._on_receive_progress = on_receive_progress
+        self._on_receive_error = on_receive_error
 
     async def handle(self, payload: bytes, ctx: RequestContext) -> None:
         """Receive metadata, stream chunks to disk, verify sha256, call on_file."""
@@ -119,16 +128,20 @@ class FileTransferService:
 
         await ctx.ack(Status.IN_PROGRESS)
 
-        directory = self._receive_dir or Path.cwd()
-        directory.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".gti-", suffix=".part", dir=directory
-        )
-        tmp_path = Path(tmp_name)
-        hasher = hashlib.sha256()
-        total = 0
-
+        tmp_path: Optional[Path] = None
         try:
+            if self._on_receive_start is not None:
+                self._on_receive_start(name, expected_size)
+
+            directory = self._receive_dir or Path.cwd()
+            directory.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=".gti-", suffix=".part", dir=directory
+            )
+            tmp_path = Path(tmp_name)
+            hasher = hashlib.sha256()
+            total = 0
+
             with os.fdopen(fd, "wb") as fh:
                 async for chunk in ctx.incoming():
                     total += len(chunk)
@@ -140,6 +153,8 @@ class FileTransferService:
                     fh.write(chunk)
                     if self._on_progress is not None:
                         self._on_progress(total, expected_size)
+                    if self._on_receive_progress is not None:
+                        self._on_receive_progress(name, total, expected_size)
 
             if total != expected_size:
                 raise ValueError(
@@ -153,6 +168,7 @@ class FileTransferService:
 
             final_path = unique_path(directory, name)
             os.replace(tmp_path, final_path)
+            tmp_path = None
             self._on_file(name, final_path)
             await ctx.emit(
                 json.dumps(
@@ -161,16 +177,22 @@ class FileTransferService:
                 end=True,
             )
         except asyncio.CancelledError:
-            try:
-                tmp_path.unlink()
-            except FileNotFoundError:
-                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except FileNotFoundError:
+                    pass
+            if self._on_receive_error is not None:
+                self._on_receive_error(name, "transfer cancelled")
             raise
         except Exception as exc:
-            try:
-                tmp_path.unlink()
-            except FileNotFoundError:
-                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except FileNotFoundError:
+                    pass
+            if self._on_receive_error is not None:
+                self._on_receive_error(name, str(exc))
             await ctx.error(str(exc))
 
     async def send(

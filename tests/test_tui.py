@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
 import tempfile
 import unittest
@@ -8,12 +9,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from aiohttp import ClientSession
-from textual.widgets import Input, OptionList, RichLog, Switch
+from textual.widgets import Input, OptionList, ProgressBar, RichLog, Switch
 
 from gti.config import Config, load_config
 from gti.connection import ConnectionManager
 from gti.tui import GTIApp
-from tests.test_connection import Radio
+from tests.test_connection import Radio, wait_for
 
 
 class TestTUI(unittest.IsolatedAsyncioTestCase):
@@ -181,3 +182,119 @@ class TestTUI(unittest.IsolatedAsyncioTestCase):
             await pilot.click("#host")
             await pilot.pause()
             self.assertFalse(manager.host_inference)
+
+
+class TestTUIFileTransfer(unittest.IsolatedAsyncioTestCase):
+    async def test_send_command_completion_and_validation(self) -> None:
+        config = Config("Alice", "0" * 32)
+        manager = ConnectionManager(
+            config, factory=Radio().factory("a"), retry_delay=0.02
+        )
+        app = GTIApp(config, manager=manager)
+        async with app.run_test(size=(110, 35)) as pilot:
+            chat = app.query_one("#chat", Input)
+            await pilot.press("slash", "s")
+            await pilot.pause()
+            self.assertTrue(app.query_one("#commands", OptionList).display)
+            await pilot.press("tab")
+            await pilot.pause()
+            self.assertEqual(chat.value, "/send ")
+            chat.value = "/send"
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertTrue(any("Usage: /send" in line.text
+                                for line in app.query_one("#messages", RichLog).lines))
+            chat.value = "/send /no/such/file.bin"
+            await pilot.press("enter")
+            await pilot.pause()
+            self.assertTrue(any("No such file" in line.text
+                                for line in app.query_one("#messages", RichLog).lines))
+
+    async def test_transfer_progress_rows_render(self) -> None:
+        config = Config("Alice", "0" * 32)
+        manager = ConnectionManager(
+            config, factory=Radio().factory("a"), retry_delay=0.02
+        )
+        app = GTIApp(config, manager=manager)
+        async with app.run_test(size=(110, 35)) as pilot:
+            app._transfer_progress("send", "big.bin", 0, 1000)
+            await pilot.pause()
+            bars = list(app.query(ProgressBar))
+            self.assertEqual(len(bars), 1)
+            self.assertEqual(bars[0].total, 1000)
+            self.assertEqual(bars[0].progress, 0)
+            app._transfer_progress("send", "big.bin", 500, 1000)
+            await pilot.pause()
+            self.assertEqual(bars[0].progress, 500)
+            app._transfer_progress("receive", "empty.bin", 0, 0)
+            await pilot.pause()
+            self.assertEqual(len(list(app.query(ProgressBar))), 2)
+            app._finish_transfer("send", "big.bin")
+            app._finish_transfer("receive", "empty.bin")
+            await pilot.pause()
+            self.assertEqual(list(app.query(ProgressBar)), [])
+            self.assertEqual(app._transfers, {})
+
+    async def test_send_and_receive_files_from_tui(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_a, \
+                tempfile.TemporaryDirectory() as tmp_b:
+            radio = Radio()
+            received_b: list[tuple[str, Path]] = []
+            progress_b: list[tuple[str, str, int, int]] = []
+            options = dict(
+                retry_delay=0.02, heartbeat_interval=0.05, heartbeat_timeout=1,
+                handshake_timeout=1, fallback_delay=0.1,
+            )
+            config_a = Config("Alice", "0" * 32)
+            config_b = Config("Bob", "f" * 32)
+            manager_a = ConnectionManager(
+                config_a, factory=radio.factory("a"), download_dir=tmp_a, **options
+            )
+            manager_b = ConnectionManager(
+                config_b, factory=radio.factory("b"), download_dir=tmp_b,
+                on_file=lambda name, path: received_b.append((name, path)),
+                on_transfer_progress=lambda *args: progress_b.append(args),
+                **options,
+            )
+            manager_b.start()
+            self.addAsyncCleanup(manager_b.stop)
+            app = GTIApp(config_a, manager=manager_a)
+            async with app.run_test(size=(110, 35)) as pilot:
+                await wait_for(
+                    lambda: manager_a.peer is not None and manager_b.peer is not None
+                )
+                source = Path(tmp_a) / "hello.txt"
+                payload = b"hello over gti " * 500
+                source.write_bytes(payload)
+                chat = app.query_one("#chat", Input)
+                chat.focus()
+                chat.value = f"/send {source}"
+                await pilot.press("enter")
+                await pilot.pause()
+
+                await wait_for(lambda: len(received_b) == 1)
+                name, saved = received_b[0]
+                self.assertEqual(name, "hello.txt")
+                self.assertEqual(saved.parent, Path(tmp_b))
+                self.assertEqual(saved.read_bytes(), payload)
+                await wait_for(lambda: any(
+                    "Sent file" in line.text
+                    for line in app.query_one("#messages", RichLog).lines
+                ))
+                self.assertEqual(chat.value, "")
+                self.assertEqual(
+                    progress_b[-1], ("receive", "hello.txt", len(payload), len(payload))
+                )
+
+                reply = Path(tmp_b) / "reply.bin"
+                reply_payload = os.urandom(3 * 16 * 1024)
+                reply.write_bytes(reply_payload)
+                await manager_b.send_file(reply)
+                await wait_for(lambda: any(
+                    "Received file 'reply.bin'" in line.text
+                    for line in app.query_one("#messages", RichLog).lines
+                ))
+                saved_a = Path(tmp_a) / "reply.bin"
+                self.assertEqual(saved_a.read_bytes(), reply_payload)
+                await pilot.pause()
+                self.assertEqual(app._transfers, {})
